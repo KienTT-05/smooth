@@ -506,10 +506,11 @@ fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>)
     if shot.h <= 0.0 {
         return;
     }
-    ui.p.fill(shot, 9.0, ui.c.card);
+    ui.window_preview(w.hwnd, shot, 9.0);
     if !w.minimized {
-        ui.out.thumbs.push((w.hwnd, shot));
-    } else if let Some(id) = ui.st.owner.get(&w.hwnd) {
+        return;
+    }
+    if let Some(id) = ui.st.owner.get(&w.hwnd) {
         if let (Some(p), Some(t), Some(cover)) = (player, &ui.st.track, &ui.st.cover) {
             if shot.h > 24.0 && p.app.eq_ignore_ascii_case(&t.app) {
                 let side = (shot.h - 16.0).min(104.0);

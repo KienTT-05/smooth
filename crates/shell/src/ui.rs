@@ -345,6 +345,12 @@ impl<'a, 'p> Ui<'a, 'p> {
             self.out.caret = Some(rect(a.x + caret - shift, a.cy() - size * 0.7, 1.6, size * 1.4));
         }
     }
+    /// DWM can supply the last frame even after a window is minimized.
+    /// It draws above any fallback icon or cover painted by the view.
+    pub fn window_preview(&mut self, hwnd: isize, shot: Rect, radius: f32) {
+        self.p.fill(shot, radius, self.c.card);
+        self.out.thumbs.push((hwnd, shot));
+    }
     /// Draw an app or file picture, or its first letter until it arrives.
     pub fn picture(&self, i: &IconRef, r: Rect) {
         // Out of sight there is no need to load anything either.

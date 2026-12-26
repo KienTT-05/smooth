@@ -2,7 +2,7 @@
 use crate::clips::Flight;
 use crate::layout;
 use crate::state::*;
-use crate::surface::{px, Cx, Place, Surface};
+use crate::surface::{px, Cx, Place, Surface, SwitcherRing};
 use crate::ui::{Ctx, Spot};
 use crate::views;
 use crate::win;
@@ -128,6 +128,32 @@ pub enum Slot {
     Bar(Island),
 }
 
+/// DWM pictures live outside the moving panel. Retire the old app's pictures as
+/// soon as the panel starts moving, and wait only for the new ones.
+#[derive(Default)]
+struct Pictures {
+    wanted: Vec<(isize, Rect)>,
+    at: Option<Instant>,
+}
+
+impl Pictures {
+    /// Returns true if the pictures on screen no longer belong to this panel.
+    fn change(&mut self, list: Vec<(isize, Rect)>, now: Instant, delay: Duration) -> bool {
+        if self.wanted == list {
+            // Redrawing must not postpone the opening. Once open, let Thumbs
+            // retry sources that were unavailable without replacing good ones.
+            if self.at.is_none() && !list.is_empty() {
+                self.at = Some(now);
+            }
+            return false;
+        }
+        let clear = !self.wanted.is_empty() && !self.wanted.iter().map(|p| p.0).eq(list.iter().map(|p| p.0));
+        self.at = (!list.is_empty()).then_some(now + delay);
+        self.wanted = list;
+        clear
+    }
+}
+
 pub struct Overlay {
     pub m: Monitor,
     pub scale: f32,
@@ -144,7 +170,8 @@ pub struct Overlay {
     wall: Option<Layer>,
     lens: Lens,
     thumbs: Thumbs,
-    thumbs_at: Option<Instant>,
+    pictures: Pictures,
+    switcher_ring: Option<SwitcherRing>,
     strip: Option<Strip>,
     pub bar: Vec<(Island, Surface)>,
     /// What takes each of them over the edge and back.
@@ -185,8 +212,11 @@ impl Overlay {
     fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
         let scale = m.scale * st.cfg.general.size.factor();
         let c = &gfx.compositor;
-        // Not the topmost layer: live pictures of windows go above it.
-        let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(show), false)? };
+        // DWM owns the upper layer of the showing window. The input window is
+        // already above it and has the same origin and the switcher's hit region.
+        let desktop = c.cast::<ICompositorDesktopInterop>()?;
+        let target = unsafe { desktop.CreateDesktopWindowTarget(smooth_platform::util::hwnd(show), false)? };
+        let switcher_ring = unsafe { desktop.CreateDesktopWindowTarget(smooth_platform::util::hwnd(input), true) }.ok().map(SwitcherRing::new);
         let root = c.CreateContainerVisual()?;
         target.SetRoot(&root)?;
         let (bars, panels) = (c.CreateContainerVisual()?, c.CreateContainerVisual()?);
@@ -210,7 +240,8 @@ impl Overlay {
             wall: None,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
-            thumbs_at: None,
+            pictures: Pictures::default(),
+            switcher_ring,
             strip: None,
             bar: vec![],
             carriers: vec![],
@@ -267,6 +298,7 @@ impl Overlay {
             s.redo(&cx, &self.style)?;
         }
         self.target = None;
+        self.sync_ring();
         Ok(())
     }
 
@@ -399,8 +431,13 @@ impl Overlay {
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
-                    let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
-                    s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| s.what == p.what).or(motion.panel()) })?;
+                    let spring = match (&s.what, &p.what) {
+                        (a, b) if a == b => motion.follow(),
+                        (What::Windows(_), What::Windows(_)) => motion.follow(),
+                        (_, What::Menu(_)) => None,
+                        _ => motion.panel(),
+                    };
+                    s.update(&cx, &p.what, r, dirty, spring)?;
                 }
                 (None, Some(p)) => {
                     let r = rect_of(&p);
@@ -423,12 +460,20 @@ impl Overlay {
                 (None, None) => {}
             }
         }
+        self.sync_ring();
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {
             self.pictures(motion);
         }
         self.mask(st);
         Ok(())
+    }
+
+    fn sync_ring(&mut self) {
+        if let Some(ring) = &mut self.switcher_ring {
+            // If the upper layer is unavailable, the normal page still draws the frame.
+            let _ = ring.sync(self.sheet.as_ref());
+        }
     }
 
     /// The picture of a carried window, if any of it is on this screen.
@@ -468,7 +513,7 @@ impl Overlay {
             (None, None) => {}
         }
         if self.cargo.is_some() {
-            self.thumbs_at = None;
+            self.pictures = Pictures::default();
             let list = self.wanted_pictures();
             self.thumbs.show(&list, 9.0 * self.scale);
         }
@@ -511,11 +556,9 @@ impl Overlay {
     /// Live pictures of windows belong to the compositor, not to our glass, so they are placed by hand.
     fn pictures(&mut self, motion: Motion) {
         let list = self.wanted_pictures();
-        if list.is_empty() {
+        let delay = if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover() };
+        if self.pictures.change(list, Instant::now(), delay) {
             self.thumbs.clear();
-            self.thumbs_at = None;
-        } else {
-            self.thumbs_at = Some(Instant::now() + if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover() });
         }
     }
     fn wanted_pictures(&self) -> Vec<(isize, Rect)> {
@@ -823,12 +866,11 @@ impl Overlay {
             }
             keep
         });
-        if self.thumbs_at.is_some_and(|t| now >= t) {
-            self.thumbs_at = None;
-            let list = self.wanted_pictures();
-            self.thumbs.show(&list, 9.0 * self.scale);
+        if self.pictures.at.is_some_and(|t| now >= t) {
+            self.pictures.at = None;
+            self.thumbs.show(&self.pictures.wanted, 9.0 * self.scale);
         }
-        soon(self.thumbs_at);
+        soon(self.pictures.at);
         let panels = &self.panels;
         self.fading_drags.retain(|(v, t)| {
             if now >= *t {
@@ -868,6 +910,27 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_apps_retires_the_old_picture_without_delaying_the_new_one_on_redraw() {
+        let mut pictures = Pictures::default();
+        let start = Instant::now();
+        let delay = Motion::default().popover();
+        let card = |id| vec![(id, rect(10.0, 10.0, 200.0, 120.0))];
+        assert!(!pictures.change(card(1), start, delay));
+        let next = start + delay;
+        pictures.at = None; // The first picture is on screen.
+        assert!(pictures.change(card(2), next, delay));
+        assert!(!pictures.change(card(2), next + delay / 2, delay));
+        assert_eq!(pictures.at, Some(next + delay));
+        // Moving again before the deadline must replace the pending picture.
+        assert!(pictures.change(card(3), next + delay / 2, delay));
+        assert_eq!(pictures.wanted, card(3));
+        assert_eq!(pictures.at, Some(next + delay / 2 + delay));
+        assert!(pictures.change(vec![], next + delay, delay));
+        assert!(pictures.at.is_none());
+    }
+
     #[test]
     fn floating_panels_leave_their_islands_in_place() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None };

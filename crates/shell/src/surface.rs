@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
 
@@ -277,7 +278,7 @@ impl Page {
 
     fn drop_part(&self, v: &impl Interface) {
         if let Ok(v) = v.cast::<Visual>() {
-            let _ = self.root.Children().and_then(|c| c.Remove(&v));
+            let _ = v.Parent().and_then(|p| p.Children()).and_then(|c| c.Remove(&v));
         }
     }
 
@@ -778,6 +779,58 @@ pub struct Surface {
     pub rect: Rect,
 }
 
+/// Only the Alt+Tab frame travels over live DWM thumbnails. Keep the original
+/// animated shape so that changing the selection never restarts its spring.
+pub struct SwitcherRing {
+    target: DesktopWindowTarget,
+    current: Option<ShapeVisual>,
+}
+
+impl SwitcherRing {
+    pub fn new(target: DesktopWindowTarget) -> Self {
+        Self { target, current: None }
+    }
+
+    pub fn sync(&mut self, sheet: Option<&Surface>) -> Result<()> {
+        let selected = sheet.filter(|s| s.what == What::Switcher).and_then(|s| Some((s, &s.page.ring.as_ref()?.visual)));
+        if self.current.as_ref() == selected.map(|(_, v)| v) {
+            return Ok(());
+        }
+        if self.current.is_some() {
+            self.target.SetRoot(None::<&Visual>)?;
+            self.current = None;
+        }
+        let Some((s, ring)) = selected else { return Ok(()) };
+
+        // Follow both the glass opening and the page moving inside it. These
+        // expressions run on the compositor, even when the UI thread is asleep.
+        let glass = Self::follow(&s.glass.root)?;
+        let page = Self::follow(&s.page.root)?;
+        glass.Children()?.InsertAtTop(&page)?;
+        let above = page.Children()?;
+        let original = s.page.root.Children()?;
+        self.target.SetRoot(&glass)?;
+        original.Remove(ring)?;
+        if let Err(e) = above.InsertAtTop(ring) {
+            original.InsertAtTop(ring)?;
+            return Err(e);
+        }
+        self.current = Some(ring.clone());
+        Ok(())
+    }
+
+    fn follow(source: &ContainerVisual) -> Result<ContainerVisual> {
+        let c = source.Compositor()?;
+        let copy = c.CreateContainerVisual()?;
+        for name in ["Offset", "CenterPoint", "Scale", "Opacity"] {
+            let expr = c.CreateExpressionAnimationWithExpression(&HSTRING::from(format!("v.{name}")))?;
+            expr.SetReferenceParameter(h!("v"), source)?;
+            copy.StartAnimation(&HSTRING::from(name), &expr)?;
+        }
+        Ok(copy)
+    }
+}
+
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
@@ -874,4 +927,54 @@ impl Surface {
         let b = self.page.tick(now);
         self.old.iter().map(|o| o.1).chain(a).chain(b).min()
     }
+}
+
+#[test]
+fn switcher_selection_moves_on_the_upper_target_and_clears_when_filtered() -> Result<()> {
+    use crate::win;
+    use smooth_platform::util::{hwnd, SystemLook};
+    use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+    use windows::Win32::System::WinRT::*;
+
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _queue =
+        unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+    win::register()?;
+    // Neither window is shown. Exercise the real composition targets and spring.
+    let (show, input) = win::pair(0, 0, 1280, 720)?;
+    let gfx = Gfx::new()?;
+    let desktop = gfx.compositor.cast::<ICompositorDesktopInterop>()?;
+    let lower = unsafe { desktop.CreateDesktopWindowTarget(hwnd(show), false)? };
+    let mut upper = SwitcherRing::new(unsafe { desktop.CreateDesktopWindowTarget(hwnd(input), true)? });
+    let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false, accent: None });
+    for id in [1, 2] {
+        st.switch.push(id);
+        st.wins.push(smooth_platform::wins::Win { hwnd: id, title: id.to_string(), aumid: String::new(), exe: String::new(), pid: 1, minimized: id == 2, monitor: 1 });
+    }
+    let style = GlassStyle::new(&gfx, smooth_compose::Backdrop::Solid, 1.0, 1.0)?;
+    let lens = Lens::new(&gfx)?;
+    let ctx = Ctx { apps: 2, monitor: 1, w: 1280.0, h: 720.0 };
+    let motion = Motion::default();
+    let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+    let at = rect(300.0, 200.0, 692.0, 270.0);
+    let mut sheet = Surface::new(&cx, &style, (ctx.w, ctx.h), &What::Switcher, at, (0.5, 0.5))?;
+    lower.SetRoot(&sheet.glass.root)?;
+    upper.sync(Some(&sheet))?;
+    let ring = upper.current.clone().unwrap();
+    assert_eq!(ring.Parent()?.Parent()?, upper.target.Root()?.cast::<ContainerVisual>()?);
+    let first = sheet.page.out.ring.unwrap();
+    st.selected = 1;
+    let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+    sheet.update(&cx, &What::Switcher, at, views::topic::VIEW, motion.follow())?;
+    upper.sync(Some(&sheet))?;
+    assert_ne!(sheet.page.out.ring.unwrap(), first);
+    assert_eq!(upper.current.as_ref(), Some(&ring));
+    st.switch.clear();
+    let cx = Cx { gfx: &gfx, st: &st, motion, ctx, scale: 1.0, lens: &lens };
+    sheet.update(&cx, &What::Switcher, at, views::topic::VIEW, motion.follow())?;
+    upper.sync(Some(&sheet))?;
+    assert!(upper.current.is_none());
+    win::destroy(input);
+    win::destroy(show);
+    Ok(())
 }
